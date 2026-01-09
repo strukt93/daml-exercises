@@ -1,0 +1,112 @@
+module ERC20Test where
+import Daml.Script
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import ERC20
+
+data Parties = Parties with
+    owner: Party
+    userOne: Party
+    userTwo: Party
+    userThree: Party
+
+setupParties: Script Parties
+setupParties = script do
+    owner <- allocateParty "Owner"
+    userOne <- allocateParty "UserOne"
+    userTwo <- allocateParty "UserTwo"
+    userThree <- allocateParty "UserThree"
+    return Parties with
+        owner
+        userOne
+        userTwo
+        userThree
+
+setupContract: Party -> Text -> Text -> Script (ContractId ERC20)
+setupContract owner name symbol = script do
+    submit owner do
+        createCmd ERC20 with
+            owner = owner
+            name = name
+            symbol = symbol
+            balances = Map.empty
+            allowances = Map.empty
+            holders = Set.empty
+            spenders = Set.empty
+            totalSupply = 0
+            
+testCreate: Script ()
+testCreate = script do
+    parties@Parties{owner,userOne, userTwo, ..} <- setupParties
+    tokenCid <- setupContract owner "ERC20Example" "EXMPL"
+    contractOptional <- queryContractId owner tokenCid
+    case contractOptional of
+        Some tokenContract -> assertMsg "Contract name mismatch" (tokenContract.name == "ERC20Example")
+        None -> abort "Contract creation failed"
+    return ()
+
+testMint: Script ()
+testMint = script do
+    parties@Parties{owner,userOne, userTwo, ..} <- setupParties
+    tokenCid <- setupContract owner "ERC20Example" "EXMPL"
+    tokenCid <- submit owner do
+        exerciseCmd tokenCid $ Mint userOne 100
+    tokenCid <- submit owner do
+        exerciseCmd tokenCid $ Mint userOne 70
+    userOneBalance <- submit owner do
+        exerciseCmd tokenCid $ BalanceOf owner userOne
+    assertMsg "Incorrect balance" (userOneBalance == 170)
+    return ()
+
+testTransfer: Script ()
+testTransfer = script do
+    parties@Parties{owner,userOne, userTwo, userThree} <- setupParties
+    tokenCid <- setupContract owner "ERC20Example" "EXMPL"
+    
+    tokenCid <- submit owner do
+        exerciseCmd tokenCid $ Mint userOne 100
+    tokenCid <- submit owner do
+        exerciseCmd tokenCid $ Mint userTwo 100
+    
+    tokenCid <- submit userOne do
+        exerciseCmd tokenCid $ Transfer userOne userTwo 50
+
+    userOneBalance <- submit userOne do
+        exerciseCmd tokenCid $ BalanceOf userOne userOne
+    userTwoBalance <- submit userTwo do
+        exerciseCmd tokenCid $ BalanceOf userTwo userTwo
+
+    assertMsg "Incorrect UserOne balance after transfer" (userOneBalance == 50)
+    assertMsg "Incorrect UserTwo balance after transfer" (userTwoBalance == 150)
+
+    submitMustFail userOne do
+        exerciseCmd tokenCid $ Transfer userTwo userOne 50
+    
+    submitMustFail userThree do
+        exerciseCmd tokenCid $ Transfer userTwo userOne 50
+
+    submitMustFail userOne do
+        exerciseCmd tokenCid $ Transfer userOne userTwo 1000
+    return ()
+
+testApproval: Script ()
+testApproval = script do
+    parties@Parties{owner, userOne, userTwo, ..} <- setupParties
+    tokenCid <- setupContract owner "ERC20Example" "EXMPL"
+    tokenCid <- submit owner do
+        exerciseCmd tokenCid $ Mint userOne 100
+    tokenCid <- submit userOne do
+        exerciseCmd tokenCid $ Approve userOne userTwo 100
+    allowance <- submit userOne do
+        exerciseCmd tokenCid $ GetAllowance userOne userOne userTwo
+    assertMsg "Incorrect UserTwo allowance from UserOne, not 100" $ allowance == 100
+
+    tokenCid <- submit userTwo do
+        exerciseCmd tokenCid $ TransferFrom userTwo userOne userThree 50
+
+    -- tokenCid <- submit userOne do
+    --     exerciseCmd tokenCid $ Approve userOne userTwo 0
+    -- allowance <- submit userOne do
+    --     exerciseCmd tokenCid $ GetAllowance userOne userOne userTwo
+    -- assertMsg "Allowance not reset" $ allowance == 0
+    return ()

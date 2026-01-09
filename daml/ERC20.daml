@@ -1,0 +1,191 @@
+module ERC20 where
+import DA.Map as Map
+import DA.Set as Set
+import DA.Optional (fromOptional)
+
+isGreaterThanZero: Int -> Bool
+isGreaterThanZero n = n > 0
+
+isPositive: Int -> Bool
+isPositive n = n >= 0 
+
+hasEnoughBalance: Party -> Int -> Map Party Int -> Bool
+hasEnoughBalance holder amount balances = 
+    case (Map.lookup holder balances) of
+        Some balance -> balance >= amount
+        None -> False
+
+isHolder: Party -> Set Party -> Bool
+isHolder caller holders = Set.member caller holders
+
+hasEnoughAllowance: Party -> Party -> Int -> Map Party (Map Party Int) -> Bool
+hasEnoughAllowance holder spender amount allowances = do
+    let holderAllowances = fromOptional Map.empty $ Map.lookup holder allowances
+    let allowance = fromOptional 0 $ Map.lookup spender holderAllowances
+    (allowance /= 0) && (allowance >= amount)
+
+
+template ERC20 with
+        owner: Party
+        name: Text
+        symbol: Text
+        balances: Map Party Int
+        allowances: Map Party (Map Party Int)
+        holders: Set Party
+        spenders: Set Party
+        totalSupply: Int
+    where
+        signatory owner
+        observer Set.union holders spenders
+
+        -- Only callable by the contract owner, mints the specified amount to the supplied party
+        choice Mint: (ContractId ERC20) with
+                to: Party
+                amount: Int
+            controller owner
+            do
+                assertMsg "Mint value cannot be zero or negative" $ isGreaterThanZero amount
+                case (Map.lookup to balances) of
+                    Some balance -> create this with
+                        balances = Map.insert to (balance + amount) balances
+                        holders = Set.insert to holders
+                        totalSupply = totalSupply + amount
+                    None -> create this with
+                        balances = Map.insert to amount balances
+                        holders = Set.insert to holders
+                        totalSupply = totalSupply + amount
+        
+        {-
+            Only callable by current token holders, transfers the specific amount to the supplied party if
+            the caller's balance suffices
+        -}
+        choice Transfer: (ContractId ERC20) with
+                caller: Party
+                to: Party
+                amount: Int
+            controller caller
+            do
+                assertMsg "Transfer value cannot be zero or negative" $ isGreaterThanZero amount
+                assertMsg "Caller not an existing holder" $ isHolder caller holders
+                assertMsg "Insufficient holder balance" $ hasEnoughBalance caller amount balances
+                let toNewBalance = case (Map.lookup to balances) of
+                        None -> amount
+                        Some value -> value + amount
+                let newCallerBalance = case (Map.lookup caller balances) of
+                        None -> 0
+                        Some value -> value - amount
+                let updates = Map.fromList [(caller, newCallerBalance), (to, toNewBalance)]
+                create this with
+                    balances = Map.union updates balances
+                    holders = Set.insert to holders
+        
+        {-
+            Callable by token holders, allows them to configure token spending allowances
+            for spenders
+        -}
+        choice Approve: (ContractId ERC20) with
+                caller: Party
+                spender: Party
+                amount: Int
+            controller caller
+            do
+                assertMsg "Approval value cannot be negative" $ isPositive amount
+                assertMsg "Caller not an existing holder" $ isHolder caller holders
+                let currentAllowances = fromOptional Map.empty (Map.lookup caller allowances)
+                let update = if amount == 0 then
+                        (Map.delete spender currentAllowances)
+                    else
+                        (Map.insert spender amount currentAllowances)
+                create this with
+                    allowances = Map.insert caller update allowances
+                    spenders = Set.insert spender spenders
+        
+        {-
+            Callable by spenders, allows them to transfer tokens from a given token holder's
+            balance according to their allowance
+        -}
+        choice TransferFrom: (ContractId ERC20) with
+                spender: Party
+                from: Party
+                to: Party
+                amount: Int
+            controller spender
+            do
+                assertMsg "Transfer value cannot be zero or negative" $ isGreaterThanZero amount
+                assertMsg "Caller not an existing holder" $ isHolder from holders
+                assertMsg "Insufficient holder balance" $ hasEnoughBalance from amount balances
+                assertMsg "Not enough allowance" $ hasEnoughAllowance from spender amount allowances
+                let newToBalance = case (Map.lookup to balances) of
+                        None -> amount
+                        Some value -> value + amount
+                let newFromBalance = case (Map.lookup from balances) of
+                        None -> 0
+                        Some value -> value - amount
+                let balanceUpdates = Map.fromList [(from, newFromBalance), (to, newToBalance)]
+
+                let fromAllowances = fromOptional Map.empty $ Map.lookup from allowances
+                let allowance = fromOptional 0 $ Map.lookup spender fromAllowances
+                let allowanceUpdate = if (allowance - amount == 0) then
+                        Map.delete spender fromAllowances
+                    else
+                        Map.insert spender (allowance - amount) fromAllowances
+
+                create this with
+                    allowances = Map.insert from allowanceUpdate allowances
+                    balances = Map.union balanceUpdates balances
+                    holders = Set.insert to holders
+
+        {-
+            Callable by anyone, gets the allowance of a given spender for a given holder
+        -}
+        nonconsuming choice GetAllowance: Int with
+                caller: Party
+                holder: Party
+                spender: Party
+            controller caller
+            do
+                let holderAllowances = fromOptional Map.empty $ Map.lookup holder allowances
+                let allowance = fromOptional 0 $ Map.lookup spender holderAllowances
+                debug $ allowance
+                return allowance
+
+        
+        {-
+            Callable by anyone, gets the balance of a given party
+        -}
+        nonconsuming choice BalanceOf: Int with
+                caller: Party
+                holder: Party
+            controller caller
+            do
+                case (Map.lookup holder balances) of
+                    Some balance -> return balance
+                    None -> return 0
+
+        {-
+            Callable by anyone, gets the token total supply
+        -}
+        nonconsuming choice GetTotalSupply: Int with
+                caller: Party
+            controller caller
+            do
+                return totalSupply
+        
+        {-
+            Callable by anyone, gets the token name
+        -}
+        nonconsuming choice GetName: Text with
+                caller: Party
+            controller caller
+            do
+                return name
+        
+        {-
+            Callable by anyone, gets the token symbol
+        -}
+        nonconsuming choice GetSymbol: Text with
+                caller: Party
+            controller caller
+            do
+                return symbol
+    
